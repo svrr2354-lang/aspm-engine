@@ -1,0 +1,2 @@
+FROM golang:1.21-alpine
+RUN go install golang.org/x/tools/cmd/goimports@v0.20.0

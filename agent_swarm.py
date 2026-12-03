@@ -7,6 +7,7 @@ from typing import TypedDict, List, Dict
 from neo4j import GraphDatabase
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_chroma import Chroma
+from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 # Database & Repository Configurations
@@ -15,9 +16,10 @@ NEO4J_AUTH = ("neo4j", "aspm_admin_123")
 REPO_ROOT = Path(__file__).resolve().parent / "online-boutique"
 
 # Uniform VRAM-Safe Limits (8GB GPU: stays 100% in VRAM, 0ms reload between Agent 1 & 2)
-MAX_CTX = 4096
-MAX_OUTPUT = 1500
+MAX_CTX = 6144
+MAX_OUTPUT = 1024
 MAX_RETRIES = 3
+GO_SANDBOX_IMAGE = "aspm-go-sandbox:1.21"
 
 
 # 1. Define the Shared State across our Cyclic Agent Swarm
@@ -69,13 +71,13 @@ def retrieve_chroma_context(
     package: str,
     vuln_type: str,
     description: str,
-    max_rag_chars: int = 6500,
+    max_rag_chars: int = 4500,
 ):
     """
     Dynamic, Token-Budgeted Scoped RAG:
     1. Builds the semantic query dynamically from the vulnerability's actual description (zero hardcoded keywords).
     2. Filters ChromaDB by microservice and vulnerability category (SCA vs SAST).
-    3. Dynamically packs relevant chunks up to `max_rag_chars` (~1,600 tokens) to stay 100% VRAM-safe.
+    3. Dynamically packs relevant chunks up to `max_rag_chars` (~1,500 tokens) to leave headroom for headers & self-healing feedback.
     """
     embeddings = OllamaEmbeddings(model="nomic-embed-text")
     vector_store = Chroma(
@@ -155,7 +157,7 @@ def extract_search_replace_blocks(llm_output: str, default_files: List[str]):
     Supports explicit `<<<< SEARCH path/to/file` OR auto-detects the file from `default_files`.
     """
     pattern = re.compile(
-        r"<{4,}\s*SEARCH(?:\s+([^\r\n]+))?\s*\r?\n(.*?)\r?\n={4,}\s*\r?\n(.*?)\r?\n>{4,}\s*REPLACE",
+        r"<{3,}\s*SEARCH(?:\s+([^\r\n]+))?\s*\r?\n(.*?)\r?\n={4,}\s*\r?\n(.*?)\r?\n>{4,}\s*REPLACE",
         re.DOTALL,
     )
     results = []
@@ -189,10 +191,36 @@ def extract_search_replace_blocks(llm_output: str, default_files: List[str]):
     return results
 
 
-def run_docker_go_compiler(service_dir: Path) -> tuple[bool, str]:
+def read_file_headers(target_files: List[str]) -> str:
+    """Extracts only the import/package section of target source files (strips license boilerplate)."""
+    code_exts = (".go", ".py", ".js", ".ts", ".java", ".cs")
+    headers = []
+    for rel_path in target_files:
+        if not rel_path.endswith(code_exts):
+            continue
+        full_path = REPO_ROOT / rel_path
+        if not full_path.exists():
+            continue
+        text = full_path.read_text(encoding="utf-8")
+        if rel_path.endswith(".go"):
+            m = re.search(r"import\s*\((.*?)\)", text, re.DOTALL)
+            if m:
+                headers.append(f"[EXISTING IMPORTS IN {rel_path}]\nimport ({m.group(1)})")
+                continue
+        # Generic fallback for Python/JS/Java/C#
+        imp_lines = [
+            ln for ln in text.splitlines()[:60]
+            if re.match(r"^\s*(import |from |const .*require\(|using )", ln)
+        ]
+        if imp_lines:
+            headers.append(f"[EXISTING IMPORTS IN {rel_path}]\n" + "\n".join(imp_lines))
+    return "\n\n".join(headers)
+
+
+def run_docker_go_compiler(service_dir: Path, go_filenames: List[str]) -> tuple[bool, str]:
     """
-    Runs `go vet ./...` inside an ephemeral Docker container (`golang:1.21-alpine`)
-    with a persistent module cache volume (`aspm-go-cache`) for fast 1-2s builds.
+    Runs `goimports -w <files>` (deterministic import add/cleanup) followed by
+    `go vet ./...` inside an ephemeral `aspm-go-sandbox:1.21` container.
     """
     abs_service_dir = str(service_dir.resolve())
     docker_cmd = [
@@ -207,12 +235,16 @@ def run_docker_go_compiler(service_dir: Path) -> tuple[bool, str]:
         "aspm-go-build-cache:/root/.cache/go-build",
         "-w",
         "/workspace",
-        "golang:1.21-alpine",
-        "go",
-        "vet",
-        "./...",
+        GO_SANDBOX_IMAGE,
+        "sh",
+        "-c",
+        'goimports -w "$@" && go vet ./...',
+        "_",
+        *go_filenames,
     ]
-    print(f" -> [DOCKER SANDBOX] Spinning up `golang:1.21-alpine` container for `{service_dir.name}`...")
+    print(
+        f" -> [DOCKER SANDBOX] Running `goimports -w` + `go vet ./...` in `{GO_SANDBOX_IMAGE}` for `{service_dir.name}`..."
+    )
     res = subprocess.run(
         docker_cmd,
         capture_output=True,
@@ -266,7 +298,7 @@ Provide a concise 3-sentence Triage Assessment explaining the blast radius and w
 
 
 def planner_node(state: AgentState) -> AgentState:
-    """Agent 2 (Llama-3): Retrieves dynamic token-budgeted RAG context and drafts remediation plan."""
+    """Agent 2 (Llama-3): Retrieves dynamic token-budgeted RAG context + file headers and drafts remediation plan."""
     print(f"\n[2/4] Planner Agent (llama3) drafting remediation plan for {state['service']}...")
     context, target_files = retrieve_chroma_context(
         state["service"],
@@ -275,6 +307,7 @@ def planner_node(state: AgentState) -> AgentState:
         state["vuln_details"]["type"],
         state["vuln_details"]["description"],
     )
+    file_headers = read_file_headers(target_files)
 
     llm = ChatOllama(model="llama3", temperature=0, num_ctx=MAX_CTX, num_predict=MAX_OUTPUT)
     prompt = f"""You are a Principal Security Architect.
@@ -283,6 +316,9 @@ Flagged Package/Target: {state['vuln_details']['package']}
 Description: {state['vuln_details']['description']}
 Candidate Repository Files: {target_files}
 
+File Headers & Existing Imports:
+{file_headers}
+
 Retrieved Repository Context from ChromaDB:
 {context}
 
@@ -290,7 +326,7 @@ STRICT INSTRUCTIONS:
 1. Reference the exact '[EXACT REPOSITORY FILE: ...]' path(s) from the context above.
 2. Write a concise 3-bullet remediation plan (do NOT output full code blocks here, leave code to the Coder agent):
    - Which exact file path(s) ({target_files}) and specific lines matching the vulnerability description to modify.
-   - How to fix it using ONLY standard built-in comparisons/checks without inventing non-existent helper functions or adding new imports.
+   - How to fix it using ONLY packages already listed in `File Headers & Existing Imports` above (or explicitly state the exact missing import line to add to the import block). Never recommend an unimported package without stating it must be imported.
    - Why upstream/downstream gRPC callers ({state['blast_radius']}) remain compatible."""
 
     response = llm.invoke(prompt)
@@ -303,58 +339,154 @@ STRICT INSTRUCTIONS:
 
 
 def coder_node(state: AgentState) -> AgentState:
+    """Agent 3 (Qwen2.5-Coder): Generates surgical SEARCH/REPLACE blocks (imports auto-resolved by goimports)."""
+    attempt = state.get("retry_count", 0) + 1
+    target_files = state.get("target_files") or [f"src/{state['service']}/{state['vuln_details']['package']}"]
+    primary_file = target_files[0]
+    prev_error = state.get("compiler_error", "")
+    file_headers = read_file_headers(target_files)
+
+    retry_temp = 0.0 if attempt == 1 else 0.15
+
+    print(
+        f"\n[3/4] Coder Agent (qwen2.5-coder:7b, temp={retry_temp}) generating SEARCH/REPLACE patch for {target_files} (Attempt {attempt}/{MAX_RETRIES})..."
+    )
+
+    feedback_section = ""
+    if prev_error:
+        print(f" -> [SELF-HEALING RETRY] Feeding previous sandbox/compiler error back to Qwen2.5-Coder:\n    {prev_error}")
+        feedback_section = f"""
+# PREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:
+{prev_error}
+
+RULES:
+- Copy `<<<< SEARCH` lines character-for-character from `Actual Repository File Content` below.
+- Do NOT invent non-existent standard-library functions.
+- Do NOT edit the `import (...)` block—`goimports` handles imports automatically.
+"""
+
+    system_msg = SystemMessage(
+        content=f"""You are an Autonomous Security Remediation Coder.
+You MUST respond ONLY with one or more `<<<< SEARCH <file_path>` / `====` / `>>>> REPLACE` blocks.
+Do NOT include explanations, markdown prose, or git diffs (`+`, `-`, `@@`).
+Rules:
+1. Copy `<<<< SEARCH` lines character-for-character (exact tabs/spaces) from the provided file context.
+2. Keep each block surgical (only the 3–10 lines being modified).
+3. Only call real standard-library functions or functions already defined in the file. Never invent function names.
+4. For Go files, do NOT edit the `import (...)` block—the Docker sandbox runs `goimports` automatically to add or remove standard-library imports.
+5. Never hardcode placeholder domains (like `example.com`) or edit unrelated functions.
+
+Exact format:
+<<<< SEARCH {primary_file}
+<exact original lines>
+====
+<patched replacement lines>
+>>>> REPLACE"""
+    )
+
+    human_msg = HumanMessage(
+        content=f"""Vulnerability: {state['cve_id']} ({state['vuln_details']['type']}) in microservice '{state['service']}'
+Target File(s): {target_files}
+Description: {state['vuln_details']['description']}
+
+Remediation Plan:
+{state['remediation_plan']}
+
+{file_headers}
+
+Actual Repository File Content from ChromaDB:
+{state['retrieved_context']}
+{feedback_section}
+Generate the `<<<< SEARCH` / `====` / `>>>> REPLACE` block(s) now:"""
+    )
+
+    llm = ChatOllama(model="qwen2.5-coder:7b", temperature=retry_temp, num_ctx=MAX_CTX, num_predict=MAX_OUTPUT)
+    response = llm.invoke([system_msg, human_msg])
+    return {
+        **state,
+        "code_patch": response.content,
+        "retry_count": attempt,
+    }
+
+
+def coder_node(state: AgentState) -> AgentState:
     """Agent 3 (Qwen2.5-Coder): Generates surgical SEARCH/REPLACE blocks (supports 1 or multiple files + self-healing retries)."""
     attempt = state.get("retry_count", 0) + 1
     target_files = state.get("target_files") or [f"src/{state['service']}/{state['vuln_details']['package']}"]
     primary_file = target_files[0]
     prev_error = state.get("compiler_error", "")
+    file_headers = read_file_headers(target_files)
+
+    retry_temp = 0.0 if attempt == 1 else 0.15
 
     print(
-        f"\n[3/4] Coder Agent (qwen2.5-coder:7b) generating SEARCH/REPLACE patch for {target_files} (Attempt {attempt}/{MAX_RETRIES})..."
+        f"\n[3/4] Coder Agent (qwen2.5-coder:7b, temp={retry_temp}) generating SEARCH/REPLACE patch for {target_files} (Attempt {attempt}/{MAX_RETRIES})..."
     )
 
     feedback_section = ""
     if prev_error:
-        print(f" -> [SELF-HEALING RETRY] Feeding previous Docker sandbox compiler error back to Qwen2.5-Coder:\n    {prev_error}")
+        print(f" -> [SELF-HEALING RETRY] Feeding previous sandbox/compiler error back to Qwen2.5-Coder:\n    {prev_error}")
+        undef_match = re.search(r"undefined:\s+([a-zA-Z0-9_.]+)", prev_error)
+        specific_hint = ""
+        if undef_match:
+            missing_sym = undef_match.group(1)
+            if missing_sym in GO_STDLIB_IMPORTS:
+                specific_hint = (
+                    f"- `{missing_sym}` is a Go standard library package that is NOT imported yet. "
+                    f"Add `{GO_STDLIB_IMPORTS[missing_sym]}` inside the `import (...)` block using a separate `<<<< SEARCH {primary_file}` block.\n"
+                )
+            else:
+                specific_hint = (
+                    f"- `{missing_sym}` does NOT exist. Do NOT invent standard-library functions. "
+                    f"Use only real Go standard-library functions (adding the import block if needed) or built-in string/slice checks.\n"
+                )
+
         feedback_section = f"""
-# CRITICAL SELF-HEALING FEEDBACK FROM PREVIOUS ATTEMPT (Attempt {attempt - 1} FAILED):
-Your previous patch failed the Docker Compiler Sandbox with the following error:
+# PREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:
 {prev_error}
 
-HOW TO FIX THIS COMPILER ERROR:
-- Do NOT call undefined helper functions that do not exist in `{primary_file}`!
-- Do NOT use packages unless they are already imported at the top of `{primary_file}`.
-- Write the validation inline using basic built-in operators or functions already imported in the file.
+RULES TO RESOLVE THIS ERROR:
+{specific_hint}- Copy `<<<< SEARCH` lines character-for-character ONLY from `[EXISTING IMPORTS]` or `Actual Repository File Content` below.
+- Never hardcode placeholder domains (like `example.com`) or modify unrelated functions.
 """
 
-    llm = ChatOllama(model="qwen2.5-coder:7b", temperature=0, num_ctx=MAX_CTX, num_predict=MAX_OUTPUT)
-    prompt = f"""You are an Autonomous Security Remediation Coder.
-Vulnerability: {state['cve_id']} ({state['vuln_details']['type']}) in microservice '{state['service']}'
-Candidate Repository Files: {target_files}
-Flagged Component: {state['vuln_details']['package']}
+    system_msg = SystemMessage(
+        content=f"""You are an Autonomous Security Remediation Coder.
+You MUST respond ONLY with one or more `<<<< SEARCH <file_path>` / `====` / `>>>> REPLACE` blocks.
+Do NOT include explanations, markdown prose, or git diffs (`+`, `-`, `@@`).
+Rules:
+1. Copy `<<<< SEARCH` lines character-for-character (exact tabs/spaces) from the provided file context.
+2. Keep each block surgical (only the 3–10 lines being modified).
+3. Only call real functions from the language's standard library or functions already defined in the file. Never invent function names.
+4. If you use a standard-library package not listed in `[EXISTING IMPORTS]`, include a separate `<<<< SEARCH <file_path>` block to add that import to the `import (...)` section.
+5. Never hardcode placeholder domains (like `example.com`) or edit unrelated functions.
+
+Exact format:
+<<<< SEARCH {primary_file}
+<exact original lines>
+====
+<patched replacement lines>
+>>>> REPLACE"""
+    )
+
+    human_msg = HumanMessage(
+        content=f"""Vulnerability: {state['cve_id']} ({state['vuln_details']['type']}) in microservice '{state['service']}'
+Target File(s): {target_files}
 Description: {state['vuln_details']['description']}
 
 Remediation Plan:
 {state['remediation_plan']}
-{feedback_section}
+
+{file_headers}
+
 Actual Repository File Content from ChromaDB:
 {state['retrieved_context']}
+{feedback_section}
+Generate the `<<<< SEARCH` / `====` / `>>>> REPLACE` block(s) now:"""
+    )
 
-STRICT INSTRUCTIONS:
-1. DO NOT output a raw unified diff (no `+`, `-`, or `@@` line numbers).
-2. Output one or more strict `<<<< SEARCH <file_path>` / `====` / `>>>> REPLACE` blocks.
-3. The lines inside `<<<< SEARCH` MUST be copied character-for-character (including exact tabs/spaces) from the Actual Repository File Content above.
-4. DO NOT call non-existent helper functions or unimported packages—your code will be compiled inside a real Docker container!
-
-Use EXACTLY this format:
-
-<<<< SEARCH {primary_file}
-<exact original lines from file>
-====
-<patched replacement lines>
->>>> REPLACE"""
-
-    response = llm.invoke(prompt)
+    llm = ChatOllama(model="qwen2.5-coder:7b", temperature=retry_temp, num_ctx=MAX_CTX, num_predict=MAX_OUTPUT)
+    response = llm.invoke([system_msg, human_msg])
     return {
         **state,
         "code_patch": response.content,
@@ -364,8 +496,8 @@ Use EXACTLY this format:
 
 def sandbox_qa_node(state: AgentState) -> AgentState:
     """Node 4 (Multi-File Docker Sandbox QA & Deterministic Difflib Engine):
-    Applies all SEARCH/REPLACE blocks across 1 or more files, generates a 100% accurate
-    multi-file unified diff via difflib, and runs real Docker compiler/manifest verification.
+    Applies all SEARCH/REPLACE blocks, runs deterministic `goimports` + Docker compiler/manifest
+    verification, and builds a 100% accurate multi-file unified diff via difflib.
     """
     target_files = state.get("target_files") or []
     raw_llm_output = state.get("code_patch", "")
@@ -434,7 +566,70 @@ def sandbox_qa_node(state: AgentState) -> AgentState:
                 print(f" -> [SANDBOX FAIL] {err}")
                 return {**state, "sandbox_passed": False, "compiler_error": err}
 
-    # Generate 100% mathematically accurate unified diff across all modified files via difflib
+    # Step A: Docker Compiler (`goimports` + `go vet`) & Manifest Verification
+    try:
+        go_service_files: Dict[Path, List[tuple[str, str]]] = {}
+
+        for rel_path, new_lf in patched_lf_map.items():
+            full_file_path = REPO_ROOT / rel_path
+
+            # 1. JSON validation (e.g., package.json)
+            if rel_path.endswith(".json"):
+                try:
+                    parsed_json = json.loads(new_lf)
+                    if "dependencies" not in parsed_json:
+                        raise ValueError("Missing `dependencies` key in package.json")
+                    print(f" -> [DOCKER/MANIFEST PASS] `{rel_path}` JSON syntax and dependency structure verified!")
+                except Exception as je:
+                    err = f"Patched JSON file `{rel_path}` failed validation: {je}"
+                    print(f" -> [SANDBOX COMPILER FAIL] {err}")
+                    return {**state, "sandbox_passed": False, "compiler_error": err}
+
+            # 2. Go source or go.mod manifest -> verify inside Docker sandbox
+            if rel_path.endswith(".go") or rel_path.endswith("go.mod"):
+                full_file_path.write_text(new_lf, encoding="utf-8", newline="\n")
+                if rel_path.endswith(".go"):
+                    go_service_files.setdefault(full_file_path.parent, []).append(
+                        (full_file_path.name, rel_path)
+                    )
+                else:
+                    abs_service_dir = str(full_file_path.parent.resolve())
+                    mod_check = subprocess.run(
+                        [
+                            "docker", "run", "--rm",
+                            "-v", f"{abs_service_dir}:/workspace",
+                            "-w", "/workspace",
+                            GO_SANDBOX_IMAGE,
+                            "go", "mod", "edit", "-json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if mod_check.returncode != 0:
+                        err = f"Docker `go mod edit -json` failed on `{rel_path}`:\n{mod_check.stderr.strip()}"
+                        print(f" -> [SANDBOX COMPILER FAIL] {err}")
+                        return {**state, "sandbox_passed": False, "compiler_error": err}
+                    print(f" -> [DOCKER SANDBOX PASS] `go mod edit -json` verified `{rel_path}` syntax inside `{GO_SANDBOX_IMAGE}`!")
+
+        # Run `goimports -w` + `go vet ./...` for modified `.go` services, then sync formatted content back
+        for service_dir, file_pairs in go_service_files.items():
+            filenames = [fname for fname, _ in file_pairs]
+            passed, compiler_stderr = run_docker_go_compiler(service_dir, filenames)
+            if not passed:
+                err = f"Docker Go Sandbox (`goimports` + `go vet ./...` in `{GO_SANDBOX_IMAGE}`) failed on `{service_dir.name}`:\n{compiler_stderr}"
+                print(f" -> [DOCKER COMPILER FAIL]\n{err}")
+                return {**state, "sandbox_passed": False, "compiler_error": err}
+
+            print(f" -> [DOCKER COMPILER PASS] `goimports` + `go vet ./...` compiled `{service_dir.name}` cleanly with 0 errors!")
+            for fname, rel_path in file_pairs:
+                patched_lf_map[rel_path] = (service_dir / fname).read_text(encoding="utf-8").replace("\r\n", "\n")
+    finally:
+        # Always restore all original files on disk so `git apply --check` runs against a clean working tree
+        for full_path, orig_content in originals_disk.items():
+            full_path.write_text(orig_content, encoding="utf-8")
+
+    # Step B: Generate 100% mathematically accurate unified diff (including goimports updates)
     all_unified_diffs = []
     total_diff_lines = 0
 
@@ -462,64 +657,6 @@ def sandbox_qa_node(state: AgentState) -> AgentState:
         return {**state, "sandbox_passed": False, "compiler_error": err}
 
     combined_unified_diff = "".join(all_unified_diffs)
-
-    # Step B: Multi-File Docker Compiler & Manifest Verification in Temporary Sandbox
-    try:
-        go_service_dirs = set()
-        for rel_path, new_lf in patched_lf_map.items():
-            full_file_path = REPO_ROOT / rel_path
-
-            # 1. JSON validation (e.g., package.json)
-            if rel_path.endswith(".json"):
-                try:
-                    parsed_json = json.loads(new_lf)
-                    if "dependencies" not in parsed_json:
-                        raise ValueError("Missing `dependencies` key in package.json")
-                    print(f" -> [DOCKER/MANIFEST PASS] `{rel_path}` JSON syntax and dependency structure verified!")
-                except Exception as je:
-                    err = f"Patched JSON file `{rel_path}` failed validation: {je}"
-                    print(f" -> [SANDBOX COMPILER FAIL] {err}")
-                    return {**state, "sandbox_passed": False, "compiler_error": err}
-
-            # 2. Go source or go.mod manifest -> verify inside Docker `golang:1.21-alpine`
-            if rel_path.endswith(".go") or rel_path.endswith("go.mod"):
-                full_file_path.write_text(new_lf, encoding="utf-8", newline="\n")
-                if rel_path.endswith(".go"):
-                    go_service_dirs.add(full_file_path.parent)
-                else:
-                    abs_service_dir = str(full_file_path.parent.resolve())
-                    mod_check = subprocess.run(
-                        [
-                            "docker", "run", "--rm",
-                            "-v", f"{abs_service_dir}:/workspace",
-                            "-w", "/workspace",
-                            "golang:1.21-alpine",
-                            "go", "mod", "edit", "-json",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if mod_check.returncode != 0:
-                        err = f"Docker `go mod edit -json` failed on `{rel_path}`:\n{mod_check.stderr.strip()}"
-                        print(f" -> [SANDBOX COMPILER FAIL] {err}")
-                        return {**state, "sandbox_passed": False, "compiler_error": err}
-                    print(f" -> [DOCKER SANDBOX PASS] `go mod edit -json` verified `{rel_path}` syntax inside `golang:1.21-alpine`!")
-
-        # Run real Go compiler (`go vet ./...`) inside Docker for modified `.go` services
-        for service_dir in go_service_dirs:
-            passed, compiler_stderr = run_docker_go_compiler(service_dir)
-            if not passed:
-                err = f"Docker Go Compiler (`go vet ./...` in `golang:1.21-alpine`) failed on `{service_dir.name}`:\n{compiler_stderr}"
-                print(f" -> [DOCKER COMPILER FAIL]\n{err}")
-                return {**state, "sandbox_passed": False, "compiler_error": err}
-            else:
-                print(f" -> [DOCKER COMPILER PASS] `go vet ./...` compiled `{service_dir.name}` cleanly with 0 errors!")
-    finally:
-        # Always restore all original files on disk so git apply --check runs against a clean working tree
-        for full_path, orig_content in originals_disk.items():
-            full_path.write_text(orig_content, encoding="utf-8")
-
     wrapped_patch = f"```diff\n{combined_unified_diff}```"
     print(
         f" -> [SANDBOX QA PASSED] Deterministic diff generated ({len(all_unified_diffs)} file(s), {total_diff_lines} lines) with 0 compiler errors!"
@@ -575,7 +712,7 @@ if __name__ == "__main__":
     app = build_aspm_graph()
 
     initial_state = {
-        "cve_id": "CWE-601",
+        "cve_id": "CVE-2022-24999",
         "service": "",
         "vuln_details": {},
         "blast_radius": [],
